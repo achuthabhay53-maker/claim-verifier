@@ -106,6 +106,57 @@ Then:
 3. Click **2. Validate evidence for the claim**.
 4. Read the headline result, the table (downloadable as CSV) and the per-paper details.
 
+## Use it as an API (from another app or machine)
+
+**Full guide for callers and server owners: [API.md](API.md).**
+
+`api.py` exposes the same pipeline over HTTP. Start it with `run_api.bat` (or
+`uvicorn api:app --host 0.0.0.0 --port 8000`); interactive docs are at `/docs`.
+
+Two different keys are involved:
+
+- **`X-API-Key`**: a password *you* invent for each caller. List them in the server's `API_KEYS` (comma-separated;
+  make each with `python -c "import secrets; print(secrets.token_urlsafe(32))"`). With no `API_KEYS` the API
+  refuses every request.
+- **`X-Gemini-Key`**: the caller's **own** Gemini (Vertex AI) key. Their usage is billed to them, and your key is
+  never used for their requests. The key is used for that one job only; it is never stored, cached, logged or
+  returned, and it is stripped from error messages. A request without it gets `400`.
+
+(To let callers without a key use the server's `VERTEX_API_KEY`, set `API_ALLOW_SERVER_GEMINI_KEY=true`. It is off by
+default.) `S2_API_KEY` is optional and stays on the server.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | No key needed. Reports whether keys are configured. |
+| `POST /v1/search` | `{claim, limit}` → papers and how the query was built. No judging. |
+| `POST /v1/verify` | `{claim, limit, deeper, enrich, use_cache}` → `{job_id}` straight away (a full check takes about a minute). |
+| `GET /v1/jobs/{job_id}` | `status` (`queued`/`running`/`done`/`failed`), `progress` 0–1, then `result` (headline, counts, papers, per-paper labels, quotes). |
+
+```bash
+curl -X POST http://HOST:8000/v1/verify -H "X-API-Key: YOUR_KEY" -H "X-Gemini-Key: YOUR_OWN_GEMINI_KEY" \
+     -H "Content-Type: application/json" -d '{"claim": "Virtual reality training improves surgical skills."}'
+curl http://HOST:8000/v1/jobs/JOB_ID -H "X-API-Key: YOUR_KEY"
+```
+
+```python
+import time, requests
+H = {"X-API-Key": "YOUR_KEY", "X-Gemini-Key": "YOUR_OWN_GEMINI_KEY"}
+job = requests.post("http://HOST:8000/v1/verify", headers=H, json={"claim": "..."}).json()
+while (r := requests.get(f"http://HOST:8000{job['status_url']}", headers=H).json())["status"] in ("queued", "running"):
+    time.sleep(5)
+print(r["result"]["summary"]["headline"])
+```
+
+Behaviour to know: a job is visible only to the key that created it; the same claim is served from a 24-hour cache
+(`use_cache: false` to force a fresh run); each key may start 10 checks/searches per minute and read job status 120 times per minute (`429` + `Retry-After`) and the
+server answers `503` when more than 20 jobs are active; jobs and cache live in memory, so a restart loses them and
+you should run **one** server process. Each caller's Gemini usage is billed to their own key, so **HTTPS is essential** (their key travels in a header).
+
+**Putting it on another machine safely.** Use HTTPS: run it behind a reverse proxy (nginx, Caddy, a cloud load
+balancer) that terminates TLS, because API keys travel in a header. A `Dockerfile` is included
+(`docker build -t evidence-api .`, then `docker run -p 8000:8000 -e API_KEYS=... -e VERTEX_API_KEY=... evidence-api`).
+Prefer restricting the port to the caller's IP range. Rotate a key by editing `API_KEYS` and restarting.
+
 ## Tests
 
 The default suite is offline: no network and no API keys.
